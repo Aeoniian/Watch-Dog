@@ -50,7 +50,7 @@ internal sealed partial class Watchdog
         if (!RescueEnabled) return "Turn on Rescue Allies for all accounts first.";
         if (!_wasInGame) return "Log in and enter a map before requesting help.";
         if (RescueActive) return "This account is already helping someone else.";
-        if (_busy || _restarting != 0) return "Wait for account recovery to finish before requesting help.";
+        if (RecoveryInProgress || HostIsRelogging || _restarting != 0) return "Wait for account recovery to finish before requesting help.";
         if (_rsCalling || _rsHoldingHelpers) return "Help is already requested for this map.";
         if (Interlocked.CompareExchange(ref _rsManualRequest, 1, 0) != 0)
             return "Your help request is already queued.";
@@ -69,7 +69,7 @@ internal sealed partial class Watchdog
                 ? _rsLastHelped.Values.Select(v => Math.Max(0, (cooldownMs - unchecked(now-v) + 999)/1000)).Where(v => v > 0).OrderBy(v => v).ToArray()
                 : [];
             bool requesting = _manager.ScriptRunning && !RescueSession.IsPaused(_manager) && !RescueActive;
-            string helper = RescueActive ? "Helping an account." : _rsCalling ? "Requesting help." : _rsHoldingHelpers ? "Helpers are staying in this map." : _bot.Auto.IsRunning ? "Manual auto attack/hunt is active." : (_busy || _restarting != 0) ? "Recovery is in progress." : _rsScanStatus;
+            string helper = RescueActive ? "Helping an account." : _rsCalling ? "Requesting help." : _rsHoldingHelpers ? "Helpers are staying in this map." : _bot.Auto.IsRunning ? "Manual auto attack/hunt is active." : (RecoveryInProgress || _restarting != 0) ? "Recovery is in progress." : _rsScanStatus;
             RescueStatusSnapshot status = new(DateTime.UtcNow, RescueEnabled, RescueAllowed,
                 _rsDeathStreak, _rsStreakSince == 0 ? 0 : unchecked(now-_rsStreakSince), store.DelayMinutes,
                 store.DeathsBeforeRescue, store.CooldownEnabled, requesting, _rsCalling || _rsHoldingHelpers, helper, _rsPhase, _rsOutcome, cooldowns);
@@ -444,7 +444,7 @@ internal sealed partial class Watchdog
 
     private void ScanForRescueCalls()
     {
-        if (!RescueAllowed || RescueActive || _rsCalling || _bot.Auto.IsRunning || _busy || _restarting != 0 || _userLoggedOut)
+        if (!RescueAllowed || RescueActive || _rsCalling || _bot.Auto.IsRunning || RecoveryInProgress || HostIsRelogging || _restarting != 0 || _userLoggedOut)
             return;
         if (!Directory.Exists(RescueDir))
         { _rsScanStatus = "No active rescue calls seen."; return; }

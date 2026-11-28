@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.0.6
+
+- Counts your own successful damage against monsters as script progress. Hits from other players, healing, and failed attacks do not reset the stall timer.
+- Paused scripts get a fresh stall timer when they resume. If the client’s own script watchdog is active, it handles stall recovery.
+- Defers recovery while the client is relogging and prevents two plugin recovery requests from starting at the same time.
+- Empty-room recovery tracks attempts per room and checks again before moving the character.
+
 ## v1.0.5 (2026-11-08)
 
 - **Empty room fix that triggers** (v1.0.4 did not for the reported case): a map with no monsters at all now also counts as an empty room, not only a character that is not loaded. After the configured time (90 seconds) with a script running, Watch Dog jumps to the current cell, twice, and the third time rejoins the room if the character is not loaded. It logs when it first suspects an empty room. Reported with a video by Ramon Douglas.

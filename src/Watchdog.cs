@@ -24,11 +24,14 @@ internal sealed partial class Watchdog
         _manager = manager;
         _dispatcher = dispatcher;
         _options = options;
+        _hostWatchdog = bot.GetType().GetProperty("Watchdog");
+        _scriptPaused = manager.GetType().GetProperty("ScriptPaused");
         try
         {
             Type servers = bot.Servers.GetType();
             _intentionalProp = servers.GetProperty("IsIntentionalLogout");
             _disconnectForRelogin = servers.GetMethod("DisconnectForRelogin", Type.EmptyTypes);
+            _hostRelogging = servers.GetProperty("IsReloginInProgress");
         }
         catch { }
     }
@@ -68,6 +71,8 @@ internal sealed partial class Watchdog
             {
                 if (Opt<bool>("enabled", true))
                     Tick();
+                else
+                    _stuckSince = 0;
             }
             catch (Exception ex)
             {
@@ -140,7 +145,8 @@ internal sealed partial class Watchdog
     private string? _server, _room, _cell, _pad;
     private int _roomCheck;
 
-    private volatile bool _busy;             // a recovery of ours is running
+    private int _recovering;
+    private bool RecoveryInProgress => Volatile.Read(ref _recovering) != 0;
     private int _stalls;                     // recoveries in a row without getting back in game
     private int _lastAction;
     private readonly Dictionary<string, int> _avoidServers = new(StringComparer.OrdinalIgnoreCase);
@@ -195,7 +201,7 @@ internal sealed partial class Watchdog
     {
         int now = Environment.TickCount;
         TrackScriptStops(now);
-        if (_busy)
+        if (RecoveryInProgress)
             return;
 
         if (InGame)
@@ -212,6 +218,7 @@ internal sealed partial class Watchdog
         // Just left the game.
         if (_wasInGame)
         {
+            _stuckSince = 0;
             _wasInGame = false;
             Interlocked.Exchange(ref _rsManualRequest, 0);
             if (_rsCalling || _rsHoldingHelpers)
@@ -426,7 +433,7 @@ internal sealed partial class Watchdog
             _fallbackSince = 0;
             return;
         }
-        if (_busy || _restarting != 0 || RescueActive || _restartScript)
+        if (RecoveryInProgress || HostIsRelogging || _restarting != 0 || RescueActive || _restartScript)
         {
             _fallbackSince = 0;
             return;
@@ -468,7 +475,7 @@ internal sealed partial class Watchdog
         }
         if (_scriptSeenAt == 0)
             return;
-        if (_busy || !InGame)
+        if (RecoveryInProgress || HostIsRelogging || !InGame)
         {
             _stoppedInGameAt = 0;
             return;

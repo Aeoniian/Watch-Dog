@@ -26,7 +26,7 @@ internal sealed partial class Watchdog
 
     private void MarkUserLogout(string how)
     {
-        if (_ownLogout || _busy || _userLoggedOut)
+        if (_ownLogout || RecoveryInProgress || _userLoggedOut)
             return;
         _userLoggedOut = true;
         _userLoggedOutAt = Environment.TickCount | 1;

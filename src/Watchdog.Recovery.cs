@@ -1,3 +1,4 @@
+using Newtonsoft.Json.Linq;
 using Skua.Core.Interfaces;
 using Skua.Core.Models.Servers;
 
@@ -11,14 +12,21 @@ internal sealed partial class Watchdog
     private int _restarting;
     /// <param name="level">Recoveries in a row (spreads the retry out a little more after the first).</param>
     /// <param name="loginStuck">The login itself is stuck (reset the login screen), rather than a relog from in game.</param>
-    private void StartRecovery(string why, int level, bool loginStuck)
+    private bool StartRecovery(string why, int level, bool loginStuck, long? expectedCombatProgress = null)
     {
-        _busy = true;
+        if (_stop || HostIsRelogging || Interlocked.CompareExchange(ref _recovering, 1, 0) != 0)
+            return false;
+        if (expectedCombatProgress is long progress && Volatile.Read(ref _combatProgress) != progress)
+        {
+            Volatile.Write(ref _recovering, 0);
+            return false;
+        }
         _stalls++;
         _lastAction = Environment.TickCount;
         if (_stalls == 12)
             Write(" 12 recoveries in a row (AQW may be down); trying every 10 minutes from now on.");
         _ = Task.Run(() => RecoverAsync(why, level, loginStuck));
+        return true;
     }
 
     private async Task RecoverAsync(string why, int level, bool loginStuck)
@@ -78,7 +86,7 @@ internal sealed partial class Watchdog
         finally
         {
             ResetText(string.Empty);
-            _busy = false;
+            Volatile.Write(ref _recovering, 0);
         }
     }
 
@@ -196,7 +204,7 @@ internal sealed partial class Watchdog
         int start = Environment.TickCount, since = 0;
         while (!_stop && Environment.TickCount - start < timeoutMs)
         {
-            if (_busy || !InGame)
+            if (RecoveryInProgress || HostIsRelogging || !InGame)
                 since = 0;
             else if (since == 0)
                 since = Environment.TickCount | 1;
@@ -242,6 +250,7 @@ internal sealed partial class Watchdog
     private int _emptyLastFix;
     private int _emptyCheckAt;
     private bool _emptyGaveUp;
+    private string? _emptyRoom;
 
     private void CheckEmptyRoom(int now)
     {
@@ -249,7 +258,7 @@ internal sealed partial class Watchdog
             return;
         _emptyCheckAt = now;
         int seconds = Opt("emptyRoomSeconds", 90);
-        if (seconds <= 0 || !_manager.ScriptRunning || RescueActive || _busy)
+        if (seconds <= 0 || !_manager.ScriptRunning || ScriptPaused || RescueActive || RecoveryInProgress || HostIsRelogging)
         {
             _emptySince = 0;
             return;
@@ -269,6 +278,14 @@ internal sealed partial class Watchdog
         catch
         {
             return;
+        }
+        if (!string.Equals(_emptyRoom, room, StringComparison.OrdinalIgnoreCase))
+        {
+            _emptyRoom = room;
+            _emptySince = 0;
+            _emptyFixes = 0;
+            _emptyLastFix = 0;
+            _emptyGaveUp = false;
         }
         if ((loaded && !noMonsters) || string.IsNullOrWhiteSpace(room))
         {
@@ -303,7 +320,13 @@ internal sealed partial class Watchdog
         {
             try
             {
-                if (attempt < 3 || loaded)
+                if (_stop || RecoveryInProgress || HostIsRelogging || ScriptPaused || !InGame ||
+                    !_manager.ScriptRunning || !string.Equals(_bot.Map.FullName, room, StringComparison.OrdinalIgnoreCase))
+                    return;
+                bool currentlyLoaded = _bot.Player.Loaded;
+                if (currentlyLoaded && _bot.Monsters.MapMonsters is { Count: > 0 })
+                    return;
+                if (attempt < 3 || currentlyLoaded)
                 {
                     Write($" the room {room} has looked empty for {seconds} seconds (monsters: {monsterCount}, loaded: {loaded}); jumping to the current cell ({cell}).");
                     _bot.Map.Jump(cell, pad);
@@ -323,16 +346,17 @@ internal sealed partial class Watchdog
 
     private void CheckStuckScript(int now)
     {
-        if (RescueActive) return;
-        if (now - _stuckCheckAt < 30000)
-            return;
-        _stuckCheckAt = now;
         int minutes = Opt("stuckScriptMinutes", 15);
-        if (minutes <= 0 || !_manager.ScriptRunning)
+        if (minutes <= 0 || !_manager.ScriptRunning || ScriptPaused || RescueActive ||
+            RecoveryInProgress || HostIsRelogging || HostHandlesScriptStalls())
         {
             _stuckSince = 0;
             return;
         }
+        if (now - _stuckCheckAt < 30000)
+            return;
+        _stuckCheckAt = now;
+        long combatProgress = Volatile.Read(ref _combatProgress);
         string signature;
         try
         {
@@ -343,19 +367,23 @@ internal sealed partial class Watchdog
         {
             return;
         }
-        if (signature != _stuckSignature || _stuckSince == 0)
+        if (signature != _stuckSignature || combatProgress != _observedCombatProgress || _stuckSince == 0)
         {
             _stuckSignature = signature;
+            _observedCombatProgress = combatProgress;
             _stuckSince = now | 1;
             return;
         }
-        if (now - _stuckSince < minutes * 60000)
+        if (now - _stuckSince < minutes * 60000L)
             return;
         if (_lastStuckRelog != 0 && now - _lastStuckRelog < 1200000)
             return;
-        _lastStuckRelog = now | 1;
-        _stuckSince = 0;
-        StartRecovery($" the script has done nothing for {minutes} minutes (no kills, drops, quests or moving); logging out and back in", 1, false);
+        if (StartRecovery($" the script showed no progress for {minutes} minutes; logging out and back in",
+            1, false, expectedCombatProgress: combatProgress))
+        {
+            _lastStuckRelog = now | 1;
+            _stuckSince = 0;
+        }
     }
 
     // ---- "Quest Complete Failed: Missing Quest Progress" ------------------------------------------------
@@ -396,6 +424,8 @@ internal sealed partial class Watchdog
     {
         try
         {
+            if (packet is JObject json)
+                RecordCombatProgress(json);
             string raw = Convert.ToString(packet) ?? "";
             if (raw.Contains("Missing Quest Progress", StringComparison.OrdinalIgnoreCase))
                 CountQuestError(_questErrors, 5, "\"Quest Complete Failed: Missing Quest Progress\"");
@@ -439,7 +469,7 @@ internal sealed partial class Watchdog
                 return;
             _oneTimeQuest.Clear();
         }
-        if (!Opt("oneTimeQuest", true) || _busy || !InGame)
+        if (!Opt("oneTimeQuest", true) || RecoveryInProgress || !InGame)
             return;
         bool again = _lastOneTimeQuestFix != 0 && now - _lastOneTimeQuestFix < 15 * 60000;
         _lastOneTimeQuestFix = now | 1;
@@ -460,7 +490,7 @@ internal sealed partial class Watchdog
                 return;
             times.Clear();
         }
-        if (!Opt("questErrors", true) || _busy || !_manager.ScriptRunning || !InGame)
+        if (!Opt("questErrors", true) || RecoveryInProgress || !_manager.ScriptRunning || !InGame)
             return;
         if (_lastQuestRelog != 0 && now - _lastQuestRelog < 600000)
             return;
